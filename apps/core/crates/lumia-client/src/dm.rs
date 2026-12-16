@@ -82,15 +82,16 @@ pub enum Outcome {
 }
 
 /// A command the engine is waiting on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Pending {
     /// A commit; on the ack, merge and send the welcome.
     Commit {
         channel_id: Vec<u8>,
         welcome: Option<Vec<u8>>,
         epoch: u64,
-        /// Whether this commit created the group (drop it on refusal).
-        creating: bool,
+        /// Whether the local group only exists because of this commit
+        /// (`create_group` or external `rejoin`) and must be dropped on refusal.
+        drop_on_refusal: bool,
         /// Leaves to remove in a follow-up commit once this one is acked
         /// (a rejoin's revoked devices, spec section 10).
         remove_after: Vec<Vec<u8>>,
@@ -169,6 +170,20 @@ type StoredSent = (Vec<u8>, Vec<u8>, u64);
 
 fn sent_key(command_id: &[u8]) -> String {
     format!("dm:sent:{}", hex(command_id))
+}
+
+fn pending_key(command_id: &[u8]) -> String {
+    format!("dm:pending:{}", hex(command_id))
+}
+
+fn save_pending(
+    store: &SqliteStore,
+    command_id: &[u8],
+    pending: &Pending,
+) -> Result<(), ClientError> {
+    let encoded = serde_json::to_string(pending).map_err(|e| ClientError::State(e.to_string()))?;
+    store.set_meta(&pending_key(command_id), &encoded)?;
+    Ok(())
 }
 
 /// A sent operation as the store keeps it: the channel, the epoch and the
@@ -622,23 +637,22 @@ impl DmEngine {
             store.set_meta(&joined_key(channel_id), "0")?;
             let commit = group.add(&provider, &self.signer, &packages)?;
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: true,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, pending))
         })?;
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: true,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), commit);
         Ok(vec![
             Outcome::Print(format!(
                 "created group for {} with {} leaves; committing",
@@ -876,22 +890,29 @@ impl DmEngine {
             Notice::Acked { command_id, seq } => {
                 let pending = match self.pending.remove(command_id) {
                     Some(pending) => pending,
-                    // A send from before a restart, resent from the outbox:
+                    // A command from before a restart, resent from the outbox:
                     // the store still knows what it was.
-                    None => match self.stored_sent(command_id)? {
-                        Some((channel_id, op, epoch)) => Pending::Message {
-                            channel_id,
-                            op,
-                            epoch,
+                    None => match self.stored_pending(command_id)? {
+                        Some(pending) => pending,
+                        None => match self.stored_sent(command_id)? {
+                            Some((channel_id, op, epoch)) => Pending::Message {
+                                channel_id,
+                                op,
+                                epoch,
+                            },
+                            None => return Ok(Vec::new()),
                         },
-                        None => return Ok(Vec::new()),
                     },
                 };
                 self.on_ack(command_id, *seq, pending).await
             }
             Notice::Error(error) => {
-                let Some(pending) = self.pending.remove(&error.command_id) else {
-                    return Ok(Vec::new());
+                let pending = match self.pending.remove(&error.command_id) {
+                    Some(pending) => pending,
+                    None => match self.stored_pending(&error.command_id)? {
+                        Some(pending) => pending,
+                        None => return Ok(Vec::new()),
+                    },
                 };
                 let mut out = self.on_refused(pending, error)?;
                 // The missed events may already be in; catching up runs the
@@ -938,7 +959,10 @@ impl DmEngine {
                 self.sent.remove(command_id);
                 Ok(vec![Outcome::Delivered(command_id.to_vec())])
             }
-            Pending::Welcome { channel_id } => Ok(vec![Outcome::GroupReady(channel_id)]),
+            Pending::Welcome { channel_id } => {
+                self.store.set_meta(&pending_key(command_id), "")?;
+                Ok(vec![Outcome::GroupReady(channel_id)])
+            }
             Pending::Commit {
                 channel_id,
                 welcome,
@@ -962,10 +986,18 @@ impl DmEngine {
                                 channel_id: channel_id.clone(),
                                 bytes: command.encode_to_vec(),
                             })?;
+                            save_pending(
+                                store,
+                                &command.command_id,
+                                &Pending::Welcome {
+                                    channel_id: channel_id.clone(),
+                                },
+                            )?;
                             Some(command)
                         }
                         None => None,
                     };
+                    store.set_meta(&pending_key(command_id), "")?;
                     Ok::<_, ClientError>((info, welcome_command))
                 })?;
                 self.api
@@ -1001,11 +1033,12 @@ impl DmEngine {
     ) -> Result<Vec<Outcome>, ClientError> {
         let Pending::Commit {
             channel_id,
-            creating,
+            drop_on_refusal,
             epoch,
             ..
         } = pending
         else {
+            self.store.set_meta(&pending_key(&error.command_id), "")?;
             return Ok(vec![Outcome::Print(format!(
                 "command refused: {} {}",
                 error.code, error.message
@@ -1015,25 +1048,36 @@ impl DmEngine {
             let provider = Provider::new(store);
             if let Some(mut group) = Conversation::load(&provider, &channel_id)? {
                 group.discard_pending(&provider)?;
-                if creating {
+                if drop_on_refusal {
                     group.delete(&provider)?;
                 }
             }
+            store.set_meta(&pending_key(&error.command_id), "")?;
             Ok::<_, ClientError>(())
         })?;
-        if !creating {
+        if !drop_on_refusal {
             let on_epoch = error.details.get("state").is_some_and(|s| s == "epoch");
             self.retry_after_refusal
                 .insert(channel_id, on_epoch.then_some(epoch));
         }
-        Ok(vec![Outcome::Print(if creating {
-            "commit refused: another device created the group first; waiting for its welcome".into()
+        Ok(vec![Outcome::Print(if drop_on_refusal {
+            "commit refused: local group dropped; waiting for the accepted group state".into()
         } else {
             format!(
                 "commit refused ({}); pending commit discarded, retrying after the missed events",
                 error.details.get("state").cloned().unwrap_or_default()
             )
         })])
+    }
+
+    /// A pending commit or welcome the store remembers across a restart.
+    fn stored_pending(&self, command_id: &[u8]) -> Result<Option<Pending>, ClientError> {
+        Ok(self
+            .store
+            .meta_get(&pending_key(command_id))?
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| serde_json::from_str(v).ok()))
     }
 
     /// A sent operation the store remembers, for an ack after a restart:
@@ -1478,7 +1522,7 @@ impl DmEngine {
             ))]);
         }
         let lookup = move |i: &[u8], d: &[u8]| keys.get(&(i.to_vec(), d.to_vec())).cloned();
-        let (command, commit) = self.store.transaction(|store| {
+        let (command, commit, pending) = self.store.transaction(|store| {
             let provider = Provider::new(store);
             let mut group = Conversation::load(&provider, channel_id)?.ok_or(MlsError::NoGroup)?;
             let mut packages = Vec::with_capacity(claimed.len());
@@ -1487,24 +1531,23 @@ impl DmEngine {
             }
             let commit = group.add(&provider, &self.signer, &packages)?;
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: false,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, commit, pending))
         })?;
         let n = claimed.len();
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "adding {n} new device leaf(s); committing epoch {}",
@@ -1526,26 +1569,25 @@ impl DmEngine {
                 return Ok::<_, ClientError>(None);
             };
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: commit.welcome.clone(),
+                epoch: commit.epoch,
+                drop_on_refusal: false,
+                remove_after: Vec::new(),
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok(Some((command, commit)))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok(Some((command, commit, pending)))
         })?;
-        let Some((command, commit)): Option<(Command, Commit)> = staged else {
+        let Some((command, commit, pending)): Option<(Command, Commit, Pending)> = staged else {
             return Ok(Vec::new());
         };
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: commit.welcome,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: Vec::new(),
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "removing revoked leaves {}; committing epoch {}",
@@ -1579,7 +1621,7 @@ impl DmEngine {
             .get(&self.me.identity_id)
             .map(|r| r.revoked.keys().cloned().collect())
             .unwrap_or_default();
-        let (command, commit, stale) = self.store.transaction(|store| {
+        let (command, commit, pending) = self.store.transaction(|store| {
             let provider = Provider::new(store);
             if let Some(old) = Conversation::load(&provider, channel_id)? {
                 old.delete(&provider)?;
@@ -1605,12 +1647,20 @@ impl DmEngine {
                 }
             }
             let command = control(channel_id, commit.commit.clone(), commit.epoch);
+            let pending = Pending::Commit {
+                channel_id: channel_id.to_vec(),
+                welcome: None,
+                epoch: commit.epoch,
+                drop_on_refusal: true,
+                remove_after: stale,
+            };
             store.push_outbox(&OutboxEntry {
                 command_id: command.command_id.clone(),
                 channel_id: channel_id.to_vec(),
                 bytes: command.encode_to_vec(),
             })?;
-            Ok::<_, ClientError>((command, commit, stale))
+            save_pending(store, &command.command_id, &pending)?;
+            Ok::<_, ClientError>((command, commit, pending))
         })?;
         // Events before the join are history for this device.
         let head = self
@@ -1619,16 +1669,7 @@ impl DmEngine {
             .last()
             .map_or(0, |e| e.seq);
         self.set_processed(channel_id, head)?;
-        self.pending.insert(
-            command.command_id.clone(),
-            Pending::Commit {
-                channel_id: channel_id.to_vec(),
-                welcome: None,
-                epoch: commit.epoch,
-                creating: false,
-                remove_after: stale,
-            },
-        );
+        self.pending.insert(command.command_id.clone(), pending);
         Ok(vec![
             Outcome::Print(format!(
                 "rejoining {} by external commit from GroupInfo at epoch {}; committing epoch {}",
@@ -2134,5 +2175,508 @@ impl DmEngine {
             self.participants.insert(channel_id.to_vec(), ids.clone());
         }
         Ok(ids)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use lumia_core::identity::keys::{blake3, generate_signing_key};
+    use lumia_core::identity::roster::{device_entry, roster_body, sign_roster, NewDevice, Signer};
+    use lumia_core::proto::{
+        claim_key_package_response, ClaimKeyPackageRequest, ClaimKeyPackageResponse, DeviceKind,
+        GetGroupInfoResponse, GetRosterResponse, PublishGroupInfoRequest,
+        PublishKeyPackagesRequest, SignedRoster,
+    };
+    use prost_types::Timestamp;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type DeviceKeyPackage = (Vec<u8>, Vec<u8>);
+
+    #[derive(Default)]
+    struct MockApi {
+        rosters: HashMap<String, SignedRoster>,
+        key_packages: HashMap<Vec<u8>, Vec<DeviceKeyPackage>>,
+        group_info: HashMap<String, (Vec<u8>, u64)>,
+    }
+
+    async fn spawn_mock_api(state: Arc<Mutex<MockApi>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let mut parts = lines.next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut len = 0usize;
+                    let mut auth_account = Vec::new();
+                    let mut auth_device = Vec::new();
+                    for line in lines {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        } else if let Some(v) = line
+                            .strip_prefix("authorization: Bearer ")
+                            .or_else(|| line.strip_prefix("Authorization: Bearer "))
+                        {
+                            let mut tp = v.trim().split(':');
+                            if let (Some(a), Some(d)) = (tp.next(), tp.next()) {
+                                auth_account = ::hex::decode(a).unwrap_or_default();
+                                auth_device = ::hex::decode(d).unwrap_or_default();
+                            }
+                        }
+                    }
+                    while buf.len() < head_end + len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[head_end..head_end + len];
+                    let (status, resp_body) = {
+                        let mut s = state.lock().unwrap();
+                        if method == "GET"
+                            && path.starts_with("/api/v1/accounts/")
+                            && path.ends_with("/roster")
+                        {
+                            let acct = path
+                                .trim_start_matches("/api/v1/accounts/")
+                                .trim_end_matches("/roster");
+                            match s.rosters.get(acct) {
+                                Some(r) => (
+                                    "200 OK",
+                                    GetRosterResponse {
+                                        roster: Some(r.clone()),
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages" {
+                            let req = PublishKeyPackagesRequest::decode(body).unwrap();
+                            let entry = s.key_packages.entry(auth_account).or_default();
+                            for kp in req.key_packages {
+                                entry.push((auth_device.clone(), kp));
+                            }
+                            if !req.last_resort_key_package.is_empty() {
+                                entry.push((auth_device, req.last_resort_key_package));
+                            }
+                            ("200 OK", Vec::new())
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages/claim" {
+                            let req = ClaimKeyPackageRequest::decode(body).unwrap();
+                            let mut out = Vec::new();
+                            if let Some(pool) = s.key_packages.get_mut(&req.account_id) {
+                                if let Some(pos) =
+                                    pool.iter().position(|(dev, _)| dev != &auth_device)
+                                {
+                                    let (dev, kp) = pool.remove(pos);
+                                    out.push(claim_key_package_response::Claimed {
+                                        device_id: dev,
+                                        key_package: kp,
+                                    });
+                                }
+                            }
+                            (
+                                "200 OK",
+                                ClaimKeyPackageResponse { key_packages: out }.encode_to_vec(),
+                            )
+                        } else if method == "POST" && path == "/api/v1/mls/group-info" {
+                            let req = PublishGroupInfoRequest::decode(body).unwrap();
+                            s.group_info.insert(
+                                wire::display(&req.channel_id),
+                                (req.group_info, req.epoch),
+                            );
+                            ("200 OK", Vec::new())
+                        } else if method == "GET" && path.starts_with("/api/v1/mls/group-info/") {
+                            let ch = path.trim_start_matches("/api/v1/mls/group-info/");
+                            match s.group_info.get(ch) {
+                                Some((gi, epoch)) => (
+                                    "200 OK",
+                                    GetGroupInfoResponse {
+                                        group_info: gi.clone(),
+                                        epoch: *epoch,
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else {
+                            ("404 Not Found", Vec::new())
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn make_device(
+        acct_byte: u8,
+        dev_byte: u8,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, SignedRoster, Verified) {
+        let root = generate_signing_key().unwrap();
+        let id = blake3(&root.verifying_key().to_bytes()).to_vec();
+        let dev_key = generate_signing_key().unwrap();
+        let seed = dev_key.to_bytes().to_vec();
+        let dev_id = vec![dev_byte; 16];
+        let acct_id = vec![acct_byte; 16];
+        let now = Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+        let entry = device_entry(
+            &id,
+            &NewDevice {
+                device_id: dev_id.clone(),
+                public_key: dev_key.verifying_key().to_bytes().to_vec(),
+                label: "dev".into(),
+                kind: DeviceKind::Native,
+                web_origin: String::new(),
+                added_at: now,
+            },
+            Signer::Root(&root),
+        );
+        let body = roster_body(
+            &id,
+            1,
+            &root.verifying_key().to_bytes(),
+            vec![],
+            vec![entry],
+            vec![],
+            now,
+        );
+        let signed = sign_roster(&body, Signer::Root(&root));
+        let verified = verify_roster(&signed, None, ts_nanos(Some(&now))).unwrap();
+        (acct_id, dev_id, seed, signed, verified)
+    }
+
+    fn api_for(base: &str, acct: &[u8], dev: &[u8]) -> Api {
+        Api::new(base).with_token(Some(format!("{}:{}", hex(acct), hex(dev))))
+    }
+
+    fn extract_send(outcomes: Vec<Outcome>) -> Command {
+        outcomes
+            .into_iter()
+            .find_map(|o| match o {
+                Outcome::Send(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected Outcome::Send")
+    }
+
+    fn epoch_refusal(command_id: Vec<u8>) -> Notice {
+        let mut details = HashMap::new();
+        details.insert("state".into(), "epoch".into());
+        Notice::Error(lumia_core::proto::Error {
+            code: lumia_core::proto::ErrorCode::FailedPrecondition as i32,
+            message: "epoch conflict".into(),
+            command_id,
+            details,
+            retry_after_seconds: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn commit_ack_after_restart_still_sends_welcome_and_publishes_group_info() {
+        let mock = Arc::new(Mutex::new(MockApi::default()));
+        let base = spawn_mock_api(Arc::clone(&mock)).await;
+        let dir = std::env::temp_dir().join(format!(
+            "lumia-dm-restart-ack-{}",
+            wire::display(&wire::new_id())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (acct_a, dev_a, seed_a, signed_a, ver_a) = make_device(1, 0x11);
+        let (acct_b, dev_b, seed_b, signed_b, ver_b) = make_device(2, 0x22);
+        {
+            let mut s = mock.lock().unwrap();
+            s.rosters.insert(wire::display(&acct_a), signed_a);
+            s.rosters.insert(wire::display(&acct_b), signed_b);
+        }
+        let ch_id = vec![0x43; 16];
+        let ch = Channel {
+            channel_id: ch_id.clone(),
+            kind: ChannelKind::PersonalDm as i32,
+            participant_account_ids: vec![acct_a.clone(), acct_b.clone()],
+            ..Default::default()
+        };
+
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let mut eng_b = DmEngine::new(
+            api_for(&base, &acct_b, &dev_b),
+            SqliteStore::open(&db_b).unwrap(),
+            acct_b.clone(),
+            dev_b.clone(),
+            &seed_b,
+            None,
+            ver_b,
+        )
+        .unwrap();
+        eng_b.record_channel(&ch).unwrap();
+        eng_b
+            .on_welcome(&Welcome {
+                key_package_count: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let commit_cmd = {
+            let mut eng_a = DmEngine::new(
+                api_for(&base, &acct_a, &dev_a),
+                SqliteStore::open(&db_a).unwrap(),
+                acct_a.clone(),
+                dev_a.clone(),
+                &seed_a,
+                None,
+                ver_a.clone(),
+            )
+            .unwrap();
+            eng_a.record_channel(&ch).unwrap();
+            extract_send(eng_a.create_group(&ch_id).await.unwrap())
+        };
+        // Crash & restart Alice before the server's Ack arrives.
+        let mut eng_a = DmEngine::new(
+            api_for(&base, &acct_a, &dev_a),
+            SqliteStore::open(&db_a).unwrap(),
+            acct_a.clone(),
+            dev_a.clone(),
+            &seed_a,
+            None,
+            ver_a,
+        )
+        .unwrap();
+        eng_a.record_channel(&ch).unwrap();
+
+        let outcomes = eng_a
+            .on_notice(&Notice::Acked {
+                command_id: commit_cmd.command_id.clone(),
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        let welcome_cmd = outcomes.into_iter().find_map(|o| match o {
+            Outcome::Send(c) => Some(c),
+            _ => None,
+        });
+        assert!(
+            welcome_cmd.is_some(),
+            "acked create_group commit after restart must still emit the Welcome command"
+        );
+        assert!(
+            mock.lock()
+                .unwrap()
+                .group_info
+                .contains_key(&wire::display(&ch_id)),
+            "acked commit after restart must still publish GroupInfo"
+        );
+        assert!(
+            eng_a.is_ready(&ch_id).unwrap(),
+            "acked commit after restart must merge pending commit to epoch 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commit_refusal_after_restart_discards_pending_commit_and_unblocks_join() {
+        let mock = Arc::new(Mutex::new(MockApi::default()));
+        let base = spawn_mock_api(Arc::clone(&mock)).await;
+        let dir = std::env::temp_dir().join(format!(
+            "lumia-dm-restart-err-{}",
+            wire::display(&wire::new_id())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (acct_a, dev_a, seed_a, signed_a, ver_a) = make_device(1, 0x11);
+        let (acct_b, dev_b, seed_b, signed_b, ver_b) = make_device(2, 0x22);
+        {
+            let mut s = mock.lock().unwrap();
+            s.rosters.insert(wire::display(&acct_a), signed_a);
+            s.rosters.insert(wire::display(&acct_b), signed_b);
+        }
+        let ch_id = vec![0x44; 16];
+        let ch = Channel {
+            channel_id: ch_id.clone(),
+            kind: ChannelKind::PersonalDm as i32,
+            participant_account_ids: vec![acct_a.clone(), acct_b.clone()],
+            ..Default::default()
+        };
+
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let mut eng_b = DmEngine::new(
+            api_for(&base, &acct_b, &dev_b),
+            SqliteStore::open(&db_b).unwrap(),
+            acct_b.clone(),
+            dev_b.clone(),
+            &seed_b,
+            None,
+            ver_b,
+        )
+        .unwrap();
+        eng_b.record_channel(&ch).unwrap();
+        eng_b
+            .on_welcome(&Welcome {
+                key_package_count: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let commit_cmd = {
+            let mut eng_a = DmEngine::new(
+                api_for(&base, &acct_a, &dev_a),
+                SqliteStore::open(&db_a).unwrap(),
+                acct_a.clone(),
+                dev_a.clone(),
+                &seed_a,
+                None,
+                ver_a.clone(),
+            )
+            .unwrap();
+            eng_a.record_channel(&ch).unwrap();
+            extract_send(eng_a.create_group(&ch_id).await.unwrap())
+        };
+        // Crash & restart Alice before the server refuses her commit.
+        let mut eng_a = DmEngine::new(
+            api_for(&base, &acct_a, &dev_a),
+            SqliteStore::open(&db_a).unwrap(),
+            acct_a.clone(),
+            dev_a.clone(),
+            &seed_a,
+            None,
+            ver_a,
+        )
+        .unwrap();
+        eng_a.record_channel(&ch).unwrap();
+
+        eng_a
+            .on_notice(&epoch_refusal(commit_cmd.command_id))
+            .await
+            .unwrap();
+        let store_a = SqliteStore::open(&db_a).unwrap();
+        let provider_a = Provider::new(&store_a);
+        assert!(
+            Conversation::load(&provider_a, &ch_id).unwrap().is_none(),
+            "refused create_group commit after restart must delete the losing local group"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refused_external_rejoin_deletes_unaccepted_local_group() {
+        let mock = Arc::new(Mutex::new(MockApi::default()));
+        let base = spawn_mock_api(Arc::clone(&mock)).await;
+        let dir = std::env::temp_dir().join(format!(
+            "lumia-dm-rejoin-err-{}",
+            wire::display(&wire::new_id())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (acct_a, dev_a, seed_a, signed_a, ver_a) = make_device(1, 0x11);
+        let (acct_b, dev_b, seed_b, signed_b, ver_b) = make_device(2, 0x22);
+        {
+            let mut s = mock.lock().unwrap();
+            s.rosters.insert(wire::display(&acct_a), signed_a);
+            s.rosters.insert(wire::display(&acct_b), signed_b);
+        }
+        let ch_id = vec![0x45; 16];
+        let ch = Channel {
+            channel_id: ch_id.clone(),
+            kind: ChannelKind::PersonalDm as i32,
+            participant_account_ids: vec![acct_a.clone(), acct_b.clone()],
+            ..Default::default()
+        };
+
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let mut eng_a = DmEngine::new(
+            api_for(&base, &acct_a, &dev_a),
+            SqliteStore::open(&db_a).unwrap(),
+            acct_a.clone(),
+            dev_a.clone(),
+            &seed_a,
+            None,
+            ver_a,
+        )
+        .unwrap();
+        let mut eng_b = DmEngine::new(
+            api_for(&base, &acct_b, &dev_b),
+            SqliteStore::open(&db_b).unwrap(),
+            acct_b.clone(),
+            dev_b.clone(),
+            &seed_b,
+            None,
+            ver_b,
+        )
+        .unwrap();
+        eng_a.record_channel(&ch).unwrap();
+        eng_b.record_channel(&ch).unwrap();
+        eng_b
+            .on_welcome(&Welcome {
+                key_package_count: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Alice creates the group and publishes GroupInfo at epoch 1.
+        let commit_cmd = extract_send(eng_a.create_group(&ch_id).await.unwrap());
+        let _welcome_cmd = extract_send(
+            eng_a
+                .on_notice(&Notice::Acked {
+                    command_id: commit_cmd.command_id,
+                    seq: 1,
+                })
+                .await
+                .unwrap(),
+        );
+
+        // Bob attempts an external rejoin from GroupInfo (finalizing epoch 2 locally),
+        // then the server refuses his external commit due to a concurrent epoch conflict.
+        let rejoin_cmd = extract_send(eng_b.rejoin(&ch_id).await.unwrap());
+        eng_b
+            .on_notice(&epoch_refusal(rejoin_cmd.command_id))
+            .await
+            .unwrap();
+
+        let store_b = SqliteStore::open(&db_b).unwrap();
+        let provider_b = Provider::new(&store_b);
+        assert!(
+            Conversation::load(&provider_b, &ch_id).unwrap().is_none(),
+            "a refused external rejoin must delete its unaccepted local group rather than staying forked at epoch 2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
