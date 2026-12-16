@@ -1554,7 +1554,7 @@ fn materialize(tx: &rusqlite::Transaction<'_>, ev: &StoredEvent) -> Result<(), S
         }
         Some(event::Payload::MessageDeleted(deleted)) => {
             tx.execute(
-                "UPDATE messages SET body = '', deleted = 1, attachments = x'', cards = x'', emoji = x''
+                "UPDATE messages SET body = '', deleted = 1, mentions = '[]', attachments = x'', cards = x'', emoji = x''
                  WHERE message_id = ?1",
                 params![deleted.message_id],
             )
@@ -1606,7 +1606,14 @@ fn materialize(tx: &rusqlite::Transaction<'_>, ev: &StoredEvent) -> Result<(), S
                 params![event.channel_id, to_i64(purged.before_seq)],
             )?;
             tx.execute(
-                "UPDATE messages SET body = '', deleted = 1, attachments = x'', cards = x'', emoji = x''
+                "DELETE FROM reactions WHERE message_id IN (
+                     SELECT message_id FROM messages WHERE channel_id = ?1 AND seq < ?2
+                 )",
+                params![event.channel_id, to_i64(purged.before_seq)],
+            )
+            .map_err(backend)?;
+            tx.execute(
+                "UPDATE messages SET body = '', deleted = 1, mentions = '[]', attachments = x'', cards = x'', emoji = x''
                  WHERE channel_id = ?1 AND seq < ?2",
                 params![event.channel_id, to_i64(purged.before_seq)],
             )
@@ -2760,5 +2767,86 @@ mod tests {
         assert_eq!(store.messages(&channel, 10).unwrap().len(), 1);
         // The next account's log starts at its beginning.
         store.apply(LogKind::Account, &[6u8; 16], &[ev(1)]).unwrap();
+    }
+
+    #[test]
+    fn delete_and_purge_clear_mentions_and_reactions() {
+        use lumia_core::proto::{mention, Mention, MessageDeleted, PayloadsPurged, ReactionAdded};
+        let mut store = SqliteStore::in_memory().unwrap();
+        let ch = vec![1u8; 16];
+        let msg = |seq: u64, id: u8| {
+            stored(
+                &ch,
+                seq,
+                event::Payload::MessageCreated(MessageCreated {
+                    message: Some(Message {
+                        message_id: vec![id; 16],
+                        channel_id: ch.clone(),
+                        seq,
+                        body: "@ada hi".into(),
+                        mentions: vec![Mention {
+                            target: Some(mention::Target::AccountId(vec![5; 16])),
+                            start: 0,
+                            end: 4,
+                        }],
+                        ..Default::default()
+                    }),
+                }),
+            )
+        };
+        let react = |seq: u64, id: u8| {
+            stored(
+                &ch,
+                seq,
+                event::Payload::ReactionAdded(ReactionAdded {
+                    message_id: vec![id; 16],
+                    reaction: "👍".into(),
+                    account_id: vec![6; 16],
+                    emoji_id: Vec::new(),
+                }),
+            )
+        };
+        store
+            .apply(
+                LogKind::Channel,
+                &ch,
+                &[
+                    msg(1, 1),
+                    react(2, 1),
+                    msg(3, 2),
+                    react(4, 2),
+                    stored(
+                        &ch,
+                        5,
+                        event::Payload::MessageDeleted(MessageDeleted {
+                            message_id: vec![2; 16],
+                            purge_cache: false,
+                        }),
+                    ),
+                    stored(
+                        &ch,
+                        6,
+                        event::Payload::PayloadsPurged(PayloadsPurged { before_seq: 3 }),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let kept = store.messages(&ch, 10).unwrap();
+        assert_eq!(kept.len(), 2);
+        for m in &kept {
+            assert!(m.deleted);
+            assert!(m.body.is_empty());
+            assert!(
+                m.mentions.is_empty(),
+                "deleted/purged message {:?} retained stale mentions",
+                m.message_id
+            );
+            assert!(
+                m.reactions.is_empty(),
+                "deleted/purged message {:?} retained stale reactions",
+                m.message_id
+            );
+        }
     }
 }
