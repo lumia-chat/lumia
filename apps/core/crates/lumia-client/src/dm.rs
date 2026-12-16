@@ -81,6 +81,13 @@ pub enum Outcome {
     Delivered(Vec<u8>),
 }
 
+/// Result of processing one encrypted log event in an atomic transaction.
+enum ProcessStep {
+    Done(Vec<Outcome>),
+    Held(String),
+    RetryLeaf,
+}
+
 /// A command the engine is waiting on.
 #[derive(Debug, Clone)]
 enum Pending {
@@ -1103,28 +1110,23 @@ impl DmEngine {
                 continue;
             }
             self.ensure_rosters(channel_id).await?;
-            let mut result = self.process_one(&ev, payload)?;
-            if matches!(result, Err(MlsError::FutureEpoch { .. })) {
-                // Hold it: the commit it needs has not been processed, so
-                // leave the cursor here and try again on the next trigger.
-                out.push(Outcome::Print(format!(
-                    "[{}] held: {}",
-                    ev.seq,
-                    result
-                        .as_ref()
-                        .err()
-                        .map(ToString::to_string)
-                        .unwrap_or_default()
-                )));
-                break;
-            }
-            if matches!(result, Err(MlsError::LeafRejected(_))) {
+            let mut step = self.process_and_record(&ev, payload, true)?;
+            if matches!(step, ProcessStep::RetryLeaf) {
                 // A roster may have moved: fetch again and judge once more.
                 self.forget_rosters(channel_id);
                 self.ensure_rosters(channel_id).await?;
-                result = self.process_one(&ev, payload)?;
+                step = self.process_and_record(&ev, payload, false)?;
             }
-            out.extend(self.record(&ev, payload, result)?);
+            match step {
+                ProcessStep::Done(outcomes) => out.extend(outcomes),
+                ProcessStep::Held(reason) => {
+                    // Hold it: the commit it needs has not been processed, so
+                    // leave the cursor here and try again on the next trigger.
+                    out.push(Outcome::Print(format!("[{}] held: {reason}", ev.seq)));
+                    break;
+                }
+                ProcessStep::RetryLeaf => unreachable!("retry_leaf=false never returns RetryLeaf"),
+            }
         }
         if self.refusal_settled(channel_id)? {
             // The losing side of two concurrent commits (spec section 12):
@@ -1207,14 +1209,6 @@ impl DmEngine {
         })
     }
 
-    fn joined_epoch(&self, channel_id: &[u8]) -> Result<u64, ClientError> {
-        Ok(self
-            .store
-            .meta_get(&joined_key(channel_id))?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0))
-    }
-
     fn processed(&self, channel_id: &[u8]) -> Result<u64, ClientError> {
         Ok(self
             .store
@@ -1229,173 +1223,174 @@ impl DmEngine {
             .set_meta(&processed_key(channel_id), &seq.to_string())?)
     }
 
-    /// One event through the group, inside a savepoint that also advances
-    /// the processed cursor and records the row. Returns the MLS outcome
-    /// as a value so the caller can decide to retry on a rejected leaf.
-    fn process_one(
+    /// Processes one event through the MLS group, records any decrypted/status
+    /// row, and advances the processed cursor in one atomic SQLite transaction
+    /// (spec section 7). On `FutureEpoch` (or on `LeafRejected` when
+    /// `retry_on_leaf_rejected` is true), the transaction rolls back so MLS
+    /// state and cursor stay untouched.
+    fn process_and_record(
         &self,
         ev: &Event,
         payload: &EncryptedPayload,
-    ) -> Result<Result<Incoming, MlsError>, ClientError> {
+        retry_on_leaf_rejected: bool,
+    ) -> Result<ProcessStep, ClientError> {
         let keys = self.keys_for(&ev.channel_id);
         let lookup = move |i: &[u8], d: &[u8]| keys.get(&(i.to_vec(), d.to_vec())).cloned();
         let is_control = payload.kind == EncryptedKind::Control as i32
             || payload.kind == EncryptedKind::Welcome as i32;
-        self.store
-            .transaction(|store| {
-                let provider = Provider::new(store);
-                let result = match Conversation::load(&provider, &ev.channel_id)? {
-                    None if is_control => {
-                        match Conversation::join(&provider, &payload.mls_message, &lookup) {
-                            Ok(g) => {
-                                store.set_meta(
-                                    &joined_key(&ev.channel_id),
-                                    &g.epoch().to_string(),
-                                )?;
-                                Ok(Incoming::Commit {
-                                    epoch: g.epoch(),
-                                    added: vec![self.me.clone()],
-                                    removed: Vec::new(),
-                                    joined: None,
-                                    self_removed: false,
-                                })
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    None => Err(MlsError::BeforeJoin),
-                    Some(mut group) => group.handle(&provider, &payload.mls_message, &lookup),
-                };
-                // A rejected leaf rolls the savepoint back so a retry starts clean.
-                if matches!(result, Err(MlsError::LeafRejected(_))) {
-                    return Err(ClientError::Mls(MlsError::LeafRejected("retry")));
-                }
-                Ok::<_, ClientError>(result)
-            })
-            .or_else(|e| match e {
-                ClientError::Mls(MlsError::LeafRejected(_)) => {
-                    Ok(Err(MlsError::LeafRejected("leaf rejected")))
-                }
-                other => Err(other),
-            })
-    }
-
-    fn record(
-        &mut self,
-        ev: &Event,
-        payload: &EncryptedPayload,
-        result: Result<Incoming, MlsError>,
-    ) -> Result<Vec<Outcome>, ClientError> {
         let channel = ev.channel_id.clone();
-        let mut row = DmRow {
-            seq: ev.seq,
-            sender_identity_id: Vec::new(),
-            sender_device_id: ev.actor_device_id.clone(),
-            epoch: payload.epoch,
-            status: DmStatus::Undecryptable,
-            bytes: Vec::new(),
-        };
-        let mut out = Vec::new();
-        match result {
-            Ok(Incoming::Operation { sender, op, epoch }) => {
-                row.sender_identity_id.clone_from(&sender.identity_id);
-                row.sender_device_id.clone_from(&sender.device_id);
-                row.epoch = epoch;
-                row.status = DmStatus::Decrypted;
-                row.bytes = op.encode_to_vec();
-                out.push(Outcome::Operation {
-                    channel_id: channel.clone(),
-                    seq: ev.seq,
-                    sender,
-                    op,
-                });
-            }
-            Ok(Incoming::Commit {
-                epoch,
-                added,
-                removed,
-                joined,
-                self_removed,
-            }) => {
-                if added.len() == 1 && added[0] == self.me {
-                    out.push(Outcome::GroupReady(channel.clone()));
+
+        let tx_res = self.store.transaction(|store| {
+            let provider = Provider::new(store);
+            let result = match Conversation::load(&provider, &channel)? {
+                None if is_control => {
+                    match Conversation::join(&provider, &payload.mls_message, &lookup) {
+                        Ok(g) => {
+                            store.set_meta(&joined_key(&channel), &g.epoch().to_string())?;
+                            Ok(Incoming::Commit {
+                                epoch: g.epoch(),
+                                added: vec![self.me.clone()],
+                                removed: Vec::new(),
+                                joined: None,
+                                self_removed: false,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
-                let mut what = format!("[{}] epoch {epoch}", ev.seq);
-                if !added.is_empty() {
-                    what.push_str(&format!(
-                        "; added {}",
-                        added
-                            .iter()
-                            .map(|l| wire::display(&l.device_id))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                None => Err(MlsError::BeforeJoin),
+                Some(mut group) => group.handle(&provider, &payload.mls_message, &lookup),
+            };
+            // FutureEpoch and retryable LeafRejected roll back the transaction
+            // so neither MLS state nor the processed cursor advances.
+            if let Err(err @ MlsError::FutureEpoch { .. }) = result {
+                return Err(ClientError::Mls(err));
+            }
+            if retry_on_leaf_rejected && matches!(result, Err(MlsError::LeafRejected(_))) {
+                return Err(ClientError::Mls(MlsError::LeafRejected("retry")));
+            }
+
+            let mut row = DmRow {
+                seq: ev.seq,
+                sender_identity_id: Vec::new(),
+                sender_device_id: ev.actor_device_id.clone(),
+                epoch: payload.epoch,
+                status: DmStatus::Undecryptable,
+                bytes: Vec::new(),
+            };
+            let mut out = Vec::new();
+            let mut write_row = true;
+            match result {
+                Ok(Incoming::Operation { sender, op, epoch }) => {
+                    row.sender_identity_id.clone_from(&sender.identity_id);
+                    row.sender_device_id.clone_from(&sender.device_id);
+                    row.epoch = epoch;
+                    row.status = DmStatus::Decrypted;
+                    row.bytes = op.encode_to_vec();
+                    out.push(Outcome::Operation {
+                        channel_id: channel.clone(),
+                        seq: ev.seq,
+                        sender,
+                        op,
+                    });
                 }
-                if !removed.is_empty() {
-                    what.push_str(&format!(
-                        "; removed {}",
-                        removed
-                            .iter()
-                            .map(|l| wire::display(&l.device_id))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                Ok(Incoming::Commit {
+                    epoch,
+                    added,
+                    removed,
+                    joined,
+                    self_removed,
+                }) => {
+                    if added.len() == 1 && added[0] == self.me {
+                        out.push(Outcome::GroupReady(channel.clone()));
+                    }
+                    let mut what = format!("[{}] epoch {epoch}", ev.seq);
+                    if !added.is_empty() {
+                        what.push_str(&format!(
+                            "; added {}",
+                            added
+                                .iter()
+                                .map(|l| wire::display(&l.device_id))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if !removed.is_empty() {
+                        what.push_str(&format!(
+                            "; removed {}",
+                            removed
+                                .iter()
+                                .map(|l| wire::display(&l.device_id))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if let Some(j) = joined {
+                        what.push_str(&format!(
+                            "; device recovered: {} (re-verify its identity)",
+                            wire::display(&j.device_id)
+                        ));
+                    }
+                    if self_removed {
+                        what.push_str("; this device was removed");
+                    }
+                    out.push(Outcome::Print(what));
+                    write_row = false;
                 }
-                if let Some(j) = joined {
-                    what.push_str(&format!(
-                        "; device recovered: {} (re-verify its identity)",
-                        wire::display(&j.device_id)
-                    ));
+                Ok(Incoming::Proposal { .. } | Incoming::Welcome | Incoming::Own) => {
+                    write_row = false;
                 }
-                if self_removed {
-                    what.push_str("; this device was removed");
+                Err(_) if is_control => {
+                    // A welcome for another device, or a commit from before we
+                    // joined: nothing for us.
+                    write_row = false;
                 }
-                out.push(Outcome::Print(what));
-                self.set_processed(&channel, ev.seq)?;
-                return Ok(out);
+                Err(MlsError::BeforeJoin) => {
+                    row.status = DmStatus::BeforeJoin;
+                    out.push(Outcome::Print(format!(
+                        "[{}] sent before this device joined",
+                        ev.seq
+                    )));
+                }
+                // Encrypted in an epoch before this device joined (the sender
+                // had not processed the commit yet): history, not a failure.
+                Err(MlsError::Undecryptable)
+                    if payload.epoch
+                        < store
+                            .meta_get(&joined_key(&channel))?
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0) =>
+                {
+                    row.status = DmStatus::BeforeJoin;
+                    out.push(Outcome::Print(format!(
+                        "[{}] sent before this device joined",
+                        ev.seq
+                    )));
+                }
+                Err(e) => {
+                    out.push(Outcome::Print(format!(
+                        "[{}] could not be decrypted: {e}",
+                        ev.seq
+                    )));
+                }
             }
-            Ok(Incoming::Proposal { .. } | Incoming::Welcome | Incoming::Own) => {
-                self.set_processed(&channel, ev.seq)?;
-                return Ok(out);
+            if write_row {
+                store.put_dm_row(&channel, &row)?;
             }
-            Err(_)
-                if payload.kind == EncryptedKind::Control as i32
-                    || payload.kind == EncryptedKind::Welcome as i32 =>
-            {
-                // A welcome for another device, or a commit from before we
-                // joined: nothing for us.
-                self.set_processed(&channel, ev.seq)?;
-                return Ok(out);
-            }
-            Err(MlsError::BeforeJoin) => {
-                row.status = DmStatus::BeforeJoin;
-                out.push(Outcome::Print(format!(
-                    "[{}] sent before this device joined",
-                    ev.seq
-                )));
-            }
-            // Encrypted in an epoch before this device joined (the sender
-            // had not processed the commit yet): history, not a failure.
-            Err(MlsError::Undecryptable) if payload.epoch < self.joined_epoch(&channel)? => {
-                row.status = DmStatus::BeforeJoin;
-                out.push(Outcome::Print(format!(
-                    "[{}] sent before this device joined",
-                    ev.seq
-                )));
-            }
-            Err(e) => {
-                out.push(Outcome::Print(format!(
-                    "[{}] could not be decrypted: {e}",
-                    ev.seq
-                )));
-            }
-        }
-        self.store.transaction(|store| {
-            store.put_dm_row(&channel, &row)?;
             store.set_meta(&processed_key(&channel), &ev.seq.to_string())?;
-            Ok::<_, ClientError>(())
-        })?;
-        Ok(out)
+            Ok::<_, ClientError>(out)
+        });
+
+        match tx_res {
+            Ok(out) => Ok(ProcessStep::Done(out)),
+            Err(ClientError::Mls(err @ MlsError::FutureEpoch { .. })) => {
+                Ok(ProcessStep::Held(err.to_string()))
+            }
+            Err(ClientError::Mls(MlsError::LeafRejected(_))) if retry_on_leaf_rejected => {
+                Ok(ProcessStep::RetryLeaf)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Commits the removal of every leaf in `channel_id` the rosters no
@@ -2134,5 +2129,374 @@ impl DmEngine {
             self.participants.insert(channel_id.to_vec(), ids.clone());
         }
         Ok(ids)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use lumia_core::identity::keys::{blake3, generate_signing_key};
+    use lumia_core::identity::roster::{device_entry, roster_body, sign_roster, NewDevice, Signer};
+    use lumia_core::proto::{
+        claim_key_package_response, ClaimKeyPackageRequest, ClaimKeyPackageResponse, DeviceKind,
+        GetGroupInfoResponse, GetRosterResponse, PublishGroupInfoRequest,
+        PublishKeyPackagesRequest, SignedRoster,
+    };
+    use lumia_core::store::{LogKind, StoredEvent};
+    use prost_types::Timestamp;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type DeviceKeyPackage = (Vec<u8>, Vec<u8>);
+
+    #[derive(Default)]
+    struct MockApi {
+        rosters: HashMap<String, SignedRoster>,
+        key_packages: HashMap<Vec<u8>, Vec<DeviceKeyPackage>>,
+        group_info: HashMap<String, (Vec<u8>, u64)>,
+    }
+
+    async fn spawn_mock_api(state: Arc<Mutex<MockApi>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let mut parts = lines.next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut len = 0usize;
+                    let mut auth_account = Vec::new();
+                    let mut auth_device = Vec::new();
+                    for line in lines {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        } else if let Some(v) = line
+                            .strip_prefix("authorization: Bearer ")
+                            .or_else(|| line.strip_prefix("Authorization: Bearer "))
+                        {
+                            let mut tp = v.trim().split(':');
+                            if let (Some(a), Some(d)) = (tp.next(), tp.next()) {
+                                auth_account = ::hex::decode(a).unwrap_or_default();
+                                auth_device = ::hex::decode(d).unwrap_or_default();
+                            }
+                        }
+                    }
+                    while buf.len() < head_end + len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[head_end..head_end + len];
+                    let (status, resp_body) = {
+                        let mut s = state.lock().unwrap();
+                        if method == "GET"
+                            && path.starts_with("/api/v1/accounts/")
+                            && path.ends_with("/roster")
+                        {
+                            let acct = path
+                                .trim_start_matches("/api/v1/accounts/")
+                                .trim_end_matches("/roster");
+                            match s.rosters.get(acct) {
+                                Some(r) => (
+                                    "200 OK",
+                                    GetRosterResponse {
+                                        roster: Some(r.clone()),
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages" {
+                            let req = PublishKeyPackagesRequest::decode(body).unwrap();
+                            let entry = s.key_packages.entry(auth_account).or_default();
+                            for kp in req.key_packages {
+                                entry.push((auth_device.clone(), kp));
+                            }
+                            if !req.last_resort_key_package.is_empty() {
+                                entry.push((auth_device, req.last_resort_key_package));
+                            }
+                            ("200 OK", Vec::new())
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages/claim" {
+                            let req = ClaimKeyPackageRequest::decode(body).unwrap();
+                            let mut out = Vec::new();
+                            if let Some(pool) = s.key_packages.get_mut(&req.account_id) {
+                                if let Some(pos) =
+                                    pool.iter().position(|(dev, _)| dev != &auth_device)
+                                {
+                                    let (dev, kp) = pool.remove(pos);
+                                    out.push(claim_key_package_response::Claimed {
+                                        device_id: dev,
+                                        key_package: kp,
+                                    });
+                                }
+                            }
+                            (
+                                "200 OK",
+                                ClaimKeyPackageResponse { key_packages: out }.encode_to_vec(),
+                            )
+                        } else if method == "POST" && path == "/api/v1/mls/group-info" {
+                            let req = PublishGroupInfoRequest::decode(body).unwrap();
+                            s.group_info.insert(
+                                wire::display(&req.channel_id),
+                                (req.group_info, req.epoch),
+                            );
+                            ("200 OK", Vec::new())
+                        } else if method == "GET" && path.starts_with("/api/v1/mls/group-info/") {
+                            let ch = path.trim_start_matches("/api/v1/mls/group-info/");
+                            match s.group_info.get(ch) {
+                                Some((gi, epoch)) => (
+                                    "200 OK",
+                                    GetGroupInfoResponse {
+                                        group_info: gi.clone(),
+                                        epoch: *epoch,
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else {
+                            ("404 Not Found", Vec::new())
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn make_device(
+        acct_byte: u8,
+        dev_byte: u8,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, SignedRoster, Verified) {
+        let root = generate_signing_key().unwrap();
+        let id = blake3(&root.verifying_key().to_bytes()).to_vec();
+        let dev_key = generate_signing_key().unwrap();
+        let seed = dev_key.to_bytes().to_vec();
+        let dev_id = vec![dev_byte; 16];
+        let acct_id = vec![acct_byte; 16];
+        let now = Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+        let entry = device_entry(
+            &id,
+            &NewDevice {
+                device_id: dev_id.clone(),
+                public_key: dev_key.verifying_key().to_bytes().to_vec(),
+                label: "dev".into(),
+                kind: DeviceKind::Native,
+                web_origin: String::new(),
+                added_at: now,
+            },
+            Signer::Root(&root),
+        );
+        let body = roster_body(
+            &id,
+            1,
+            &root.verifying_key().to_bytes(),
+            vec![],
+            vec![entry],
+            vec![],
+            now,
+        );
+        let signed = sign_roster(&body, Signer::Root(&root));
+        let verified = verify_roster(&signed, None, ts_nanos(Some(&now))).unwrap();
+        (acct_id, dev_id, seed, signed, verified)
+    }
+
+    fn api_for(base: &str, acct: &[u8], dev: &[u8]) -> Api {
+        Api::new(base).with_token(Some(format!("{}:{}", hex(acct), hex(dev))))
+    }
+
+    fn extract_send(outcomes: Vec<Outcome>) -> Command {
+        outcomes
+            .into_iter()
+            .find_map(|o| match o {
+                Outcome::Send(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected Outcome::Send")
+    }
+
+    fn event_from(cmd: &Command, seq: u64, actor_account: &[u8], actor_device: &[u8]) -> Event {
+        let Some(command::Op::SendEncrypted(SendEncrypted {
+            payload: Some(payload),
+            ..
+        })) = &cmd.op
+        else {
+            panic!("expected SendEncrypted");
+        };
+        Event {
+            event_id: wire::new_id(),
+            channel_id: cmd.channel_id.clone(),
+            seq,
+            command_id: cmd.command_id.clone(),
+            actor_account_id: actor_account.to_vec(),
+            actor_device_id: actor_device.to_vec(),
+            payload: Some(event::Payload::Encrypted(payload.clone())),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_dm_row_write_rolls_back_mls_key_consumption() {
+        let mock = Arc::new(Mutex::new(MockApi::default()));
+        let base = spawn_mock_api(Arc::clone(&mock)).await;
+        let dir = std::env::temp_dir().join(format!(
+            "lumia-dm-atomic-{}",
+            wire::display(&wire::new_id())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (acct_a, dev_a, seed_a, signed_a, ver_a) = make_device(1, 0x11);
+        let (acct_b, dev_b, seed_b, signed_b, ver_b) = make_device(2, 0x22);
+        {
+            let mut s = mock.lock().unwrap();
+            s.rosters.insert(wire::display(&acct_a), signed_a);
+            s.rosters.insert(wire::display(&acct_b), signed_b);
+        }
+        let ch_id = vec![0x46; 16];
+        let ch = Channel {
+            channel_id: ch_id.clone(),
+            kind: ChannelKind::PersonalDm as i32,
+            participant_account_ids: vec![acct_a.clone(), acct_b.clone()],
+            ..Default::default()
+        };
+
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let mut eng_a = DmEngine::new(
+            api_for(&base, &acct_a, &dev_a),
+            SqliteStore::open(&db_a).unwrap(),
+            acct_a.clone(),
+            dev_a.clone(),
+            &seed_a,
+            None,
+            ver_a,
+        )
+        .unwrap();
+        let mut eng_b = DmEngine::new(
+            api_for(&base, &acct_b, &dev_b),
+            SqliteStore::open(&db_b).unwrap(),
+            acct_b.clone(),
+            dev_b.clone(),
+            &seed_b,
+            None,
+            ver_b,
+        )
+        .unwrap();
+        eng_a.record_channel(&ch).unwrap();
+        eng_b.record_channel(&ch).unwrap();
+        eng_b
+            .on_welcome(&Welcome {
+                key_package_count: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Alice creates the group and welcomes Bob; Bob processes the welcome.
+        let commit_cmd = extract_send(eng_a.create_group(&ch_id).await.unwrap());
+        let ev1 = event_from(&commit_cmd, 1, &acct_a, &dev_a);
+        let welcome_cmd = extract_send(
+            eng_a
+                .on_notice(&Notice::Acked {
+                    command_id: commit_cmd.command_id,
+                    seq: 1,
+                })
+                .await
+                .unwrap(),
+        );
+        let ev2 = event_from(&welcome_cmd, 2, &acct_a, &dev_a);
+        let init_events = vec![ev1, ev2];
+        let init_stored: Vec<StoredEvent> = init_events
+            .iter()
+            .map(|e| StoredEvent {
+                seq: e.seq,
+                bytes: e.encode_to_vec(),
+            })
+            .collect();
+        SqliteStore::open(&db_b)
+            .unwrap()
+            .apply(LogKind::Channel, &ch_id, &init_stored)
+            .unwrap();
+        eng_b.on_events(&init_events).await.unwrap();
+
+        // Alice sends an encrypted application message at seq 3.
+        let msg_cmd = extract_send(eng_a.send_text(&ch_id, "must survive write fault").unwrap());
+        let ev3 = event_from(&msg_cmd, 3, &acct_a, &dev_a);
+        SqliteStore::open(&db_b)
+            .unwrap()
+            .apply(
+                LogKind::Channel,
+                &ch_id,
+                &[StoredEvent {
+                    seq: ev3.seq,
+                    bytes: ev3.encode_to_vec(),
+                }],
+            )
+            .unwrap();
+
+        // Inject a transient write failure on dm_operations (simulating disk-full / crash
+        // between MLS decryption and persisting the decrypted row + processed cursor).
+        let raw = rusqlite::Connection::open(&db_b).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_dm_insert BEFORE INSERT ON dm_operations
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        )
+        .unwrap();
+
+        let err = eng_b.on_events(std::slice::from_ref(&ev3)).await;
+        assert!(err.is_err(), "injected write failure must surface an error");
+
+        // Clear the transient fault and retry catching up seq 3.
+        raw.execute_batch("DROP TRIGGER fail_dm_insert;").unwrap();
+        drop(raw);
+
+        eng_b.on_events(&[ev3]).await.unwrap();
+        let rows = SqliteStore::open(&db_b).unwrap().dm_rows(&ch_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].status,
+            DmStatus::Decrypted,
+            "MLS key consumption must roll back when persisting dm_operations fails, so retry still decrypts"
+        );
+        let op = DmOperation::decode(rows[0].bytes.as_slice()).unwrap();
+        match op.op {
+            Some(dm_operation::Op::Send(s)) => assert_eq!(s.body, "must survive write fault"),
+            other => panic!("unexpected op: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
