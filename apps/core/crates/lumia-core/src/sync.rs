@@ -120,6 +120,8 @@ enum LogState {
 #[derive(Debug, Clone)]
 struct ChannelSync {
     cursor: u64,
+    /// Highest server head announced by a Nudge or HighWaterMark.
+    target: u64,
     state: LogState,
     /// Out-of-order events held until the gap below them is filled.
     buffer: BTreeMap<u64, Event>,
@@ -128,6 +130,8 @@ struct ChannelSync {
 #[derive(Debug, Clone)]
 struct AccountSync {
     cursor: u64,
+    /// Highest account head announced by a HighWaterMark.
+    target: u64,
     state: LogState,
     buffer: BTreeMap<u64, AccountEvent>,
 }
@@ -168,6 +172,7 @@ impl Session {
                     id,
                     ChannelSync {
                         cursor,
+                        target: 0,
                         state: LogState::Pending,
                         buffer: BTreeMap::new(),
                     },
@@ -183,6 +188,7 @@ impl Session {
             channels,
             account: AccountSync {
                 cursor: cursors.account,
+                target: 0,
                 state: LogState::Pending,
                 buffer: BTreeMap::new(),
             },
@@ -210,6 +216,7 @@ impl Session {
                 channel_id.clone(),
                 ChannelSync {
                     cursor,
+                    target: 0,
                     state: LogState::Pending,
                     buffer: BTreeMap::new(),
                 },
@@ -334,6 +341,8 @@ impl Session {
         }
         if progressed {
             effects.extend(self.refetch_gap(channel_id));
+        } else if let Some(sync) = self.channels.get_mut(channel_id) {
+            sync.target = 0;
         }
         effects
     }
@@ -347,7 +356,11 @@ impl Session {
         for event in events {
             effects.extend(self.on_account_event(event));
         }
-        if progressed && !self.account.buffer.is_empty() && self.account.state == LogState::Live {
+        if !progressed {
+            self.account.target = 0;
+        } else if self.account.state == LogState::Live
+            && (!self.account.buffer.is_empty() || self.account.cursor < self.account.target)
+        {
             self.account.state = LogState::Fetching;
             effects.push(Effect::FetchAccount {
                 after: self.account.cursor,
@@ -356,21 +369,31 @@ impl Session {
         effects
     }
 
-    // Buffered events still sit beyond a gap after a page: fetch the next one.
+    // Buffered events or an announced head still sit beyond the cursor after a
+    // page: fetch the next one.
     fn refetch_gap(&mut self, channel_id: &[u8]) -> Vec<Effect> {
         let Some(sync) = self.channels.get_mut(channel_id) else {
             return Vec::new();
         };
-        match sync.buffer.keys().next().copied() {
-            Some(first) if sync.state == LogState::Live => {
-                sync.state = LogState::Fetching;
-                vec![Effect::Fetch {
-                    channel_id: channel_id.to_vec(),
-                    after: sync.cursor,
-                    before: first,
-                }]
-            }
-            _ => Vec::new(),
+        if sync.state != LogState::Live {
+            return Vec::new();
+        }
+        if let Some(first) = sync.buffer.keys().next().copied() {
+            sync.state = LogState::Fetching;
+            vec![Effect::Fetch {
+                channel_id: channel_id.to_vec(),
+                after: sync.cursor,
+                before: first,
+            }]
+        } else if sync.cursor < sync.target {
+            sync.state = LogState::Fetching;
+            vec![Effect::Fetch {
+                channel_id: channel_id.to_vec(),
+                after: sync.cursor,
+                before: 0,
+            }]
+        } else {
+            Vec::new()
         }
     }
 
@@ -412,10 +435,12 @@ impl Session {
             self.stored_generation = Some(welcome.recovery_generation);
             for sync in self.channels.values_mut() {
                 sync.cursor = 0;
+                sync.target = 0;
                 sync.buffer.clear();
                 sync.state = LogState::Pending;
             }
             self.account.cursor = 0;
+            self.account.target = 0;
             self.account.buffer.clear();
         }
 
@@ -557,14 +582,22 @@ impl Session {
                 events: applied,
             });
         }
-        // Anything still buffered sits beyond a gap.
-        if let Some(&first) = sync.buffer.keys().next() {
-            if sync.state != LogState::Fetching {
+        // Anything still buffered, or an announced head beyond the snapshot,
+        // sits beyond a gap.
+        if sync.state != LogState::Fetching {
+            if let Some(&first) = sync.buffer.keys().next() {
                 sync.state = LogState::Fetching;
                 effects.push(Effect::Fetch {
                     channel_id: id.clone(),
                     after: sync.cursor,
                     before: first,
+                });
+            } else if sync.cursor < sync.target {
+                sync.state = LogState::Fetching;
+                effects.push(Effect::Fetch {
+                    channel_id: id.clone(),
+                    after: sync.cursor,
+                    before: 0,
                 });
             }
         }
@@ -577,6 +610,9 @@ impl Session {
             let Some(sync) = self.channels.get_mut(&head.log_id) else {
                 continue;
             };
+            if sync.state != LogState::Pending {
+                sync.target = sync.target.max(head.seq);
+            }
             if head.seq > sync.cursor && sync.state == LogState::Live {
                 sync.state = LogState::Fetching;
                 effects.push(Effect::Fetch {
@@ -587,6 +623,9 @@ impl Session {
             }
         }
         if let Some(head) = account_head {
+            if self.account.state != LogState::Pending {
+                self.account.target = self.account.target.max(head);
+            }
             if head > self.account.cursor && self.account.state == LogState::Live {
                 self.account.state = LogState::Fetching;
                 effects.push(Effect::FetchAccount {
@@ -636,7 +675,9 @@ impl Session {
         if !applied.is_empty() {
             effects.push(Effect::ApplyAccount { events: applied });
         }
-        if !sync.buffer.is_empty() && sync.state != LogState::Fetching {
+        if (!sync.buffer.is_empty() || sync.cursor < sync.target)
+            && sync.state != LogState::Fetching
+        {
             sync.state = LogState::Fetching;
             effects.push(Effect::FetchAccount { after: sync.cursor });
         }
@@ -1123,6 +1164,115 @@ mod tests {
             sends(&s.subscribe(other, 4))[0],
             client_frame::Frame::Subscribe(_)
         ));
+    }
+
+    #[test]
+    fn nudge_and_hwm_paginate_until_announced_head() {
+        let mut s = live_session(0);
+        // Server nudges head = 5 (e.g. live gap > 1000 in production, paged at 200).
+        let effects = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::Nudge(Nudge {
+                heads: vec![Cursor {
+                    log_id: chan(),
+                    seq: 5,
+                }],
+            })),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::Fetch {
+                channel_id: chan(),
+                after: 0,
+                before: 0,
+            }]
+        );
+
+        // First page delivers 1..=2; session must keep fetching toward head 5.
+        let page1 = s.fetched(&chan(), vec![event(&chan(), 1), event(&chan(), 2)]);
+        assert_eq!(applied(&page1), vec![1, 2]);
+        assert!(
+            page1.iter().any(|e| matches!(
+                e,
+                Effect::Fetch {
+                    channel_id,
+                    after: 2,
+                    before: 0,
+                } if *channel_id == chan()
+            )),
+            "expected follow-up fetch after partial nudge page, got {page1:?}"
+        );
+
+        // Second page delivers 3..=4; session must fetch 5.
+        let page2 = s.fetched(&chan(), vec![event(&chan(), 3), event(&chan(), 4)]);
+        assert_eq!(applied(&page2), vec![3, 4]);
+        assert!(page2.iter().any(|e| matches!(
+            e,
+            Effect::Fetch {
+                channel_id,
+                after: 4,
+                before: 0,
+            } if *channel_id == chan()
+        )));
+
+        // Final page reaches 5; no more fetches.
+        let page3 = s.fetched(&chan(), vec![event(&chan(), 5)]);
+        assert_eq!(applied(&page3), vec![5]);
+        assert!(!page3.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        assert_eq!(s.cursor(&chan()), Some(5));
+
+        // HighWaterMark on the account log also paginates until account_log_seq.
+        let hwm = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::HighWaterMark(HighWaterMarkResponse {
+                heads: vec![],
+                account_log_seq: 4,
+            })),
+        });
+        assert_eq!(hwm, vec![Effect::FetchAccount { after: 0 }]);
+
+        let acct1 = s.account_fetched(vec![
+            AccountEvent {
+                seq: 1,
+                ..Default::default()
+            },
+            AccountEvent {
+                seq: 2,
+                ..Default::default()
+            },
+        ]);
+        assert!(
+            acct1.contains(&Effect::FetchAccount { after: 2 }),
+            "expected follow-up account fetch, got {acct1:?}"
+        );
+        let acct2 = s.account_fetched(vec![
+            AccountEvent {
+                seq: 3,
+                ..Default::default()
+            },
+            AccountEvent {
+                seq: 4,
+                ..Default::default()
+            },
+        ]);
+        assert!(!acct2
+            .iter()
+            .any(|e| matches!(e, Effect::FetchAccount { .. })));
+        assert_eq!(s.account_cursor(), 4);
+    }
+
+    #[test]
+    fn empty_page_stops_head_pagination() {
+        let mut s = live_session(0);
+        let _ = s.handle(ServerFrame {
+            frame: Some(server_frame::Frame::Nudge(Nudge {
+                heads: vec![Cursor {
+                    log_id: chan(),
+                    seq: 5,
+                }],
+            })),
+        });
+        // An empty page stops fetching even though cursor < announced head.
+        let empty = s.fetched(&chan(), vec![]);
+        assert!(!empty.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     }
 
     #[test]
