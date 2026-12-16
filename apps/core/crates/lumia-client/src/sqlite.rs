@@ -882,9 +882,16 @@ impl SqliteStore {
     pub fn put_dm_row(&self, channel_id: &[u8], row: &DmRow) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO dm_operations
+                "INSERT INTO dm_operations
                  (channel_id, seq, sender_identity_id, sender_device_id, epoch, status, bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (channel_id, seq) DO UPDATE SET
+                   sender_identity_id = excluded.sender_identity_id,
+                   sender_device_id = excluded.sender_device_id,
+                   epoch = excluded.epoch,
+                   status = excluded.status,
+                   bytes = excluded.bytes
+                 WHERE excluded.status = ?8 OR dm_operations.status != ?8",
                 params![
                     channel_id,
                     to_i64(row.seq),
@@ -892,11 +899,34 @@ impl SqliteStore {
                     row.sender_device_id,
                     to_i64(row.epoch),
                     row.status.code(),
-                    row.bytes
+                    row.bytes,
+                    DmStatus::Decrypted.code()
                 ],
             )
             .map(|_| ())
             .map_err(backend)
+    }
+
+    /// Whether a decrypted DM operation is already stored at `(channel_id, seq)`.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub fn has_decrypted_dm_row(&self, channel_id: &[u8], seq: u64) -> Result<bool, StoreError> {
+        let found: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM dm_operations
+                 WHERE channel_id = ?1 AND seq = ?2 AND status = ?3",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![channel_id, to_i64(seq), DmStatus::Decrypted.code()],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(backend)?;
+        Ok(found.is_some())
     }
 
     /// A conversation's decrypted log, in seq order.

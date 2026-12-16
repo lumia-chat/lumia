@@ -1102,6 +1102,12 @@ impl DmEngine {
                 self.own_event(channel_id, &ev, payload)?;
                 continue;
             }
+            if payload.kind == EncryptedKind::Application as i32
+                && self.store.has_decrypted_dm_row(channel_id, ev.seq)?
+            {
+                self.set_processed(channel_id, ev.seq)?;
+                continue;
+            }
             self.ensure_rosters(channel_id).await?;
             let mut result = self.process_one(&ev, payload)?;
             if matches!(result, Err(MlsError::FutureEpoch { .. })) {
@@ -2134,5 +2140,361 @@ impl DmEngine {
             self.participants.insert(channel_id.to_vec(), ids.clone());
         }
         Ok(ids)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use lumia_core::identity::keys::{blake3, generate_signing_key};
+    use lumia_core::identity::roster::{device_entry, roster_body, sign_roster, NewDevice, Signer};
+    use lumia_core::proto::{
+        claim_key_package_response, ClaimKeyPackageRequest, ClaimKeyPackageResponse, DeviceKind,
+        GetGroupInfoResponse, GetRosterResponse, PublishGroupInfoRequest,
+        PublishKeyPackagesRequest, SignedRoster,
+    };
+    use lumia_core::store::{LogKind, StoredEvent};
+    use prost_types::Timestamp;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type DeviceKeyPackage = (Vec<u8>, Vec<u8>);
+
+    #[derive(Default)]
+    struct MockApi {
+        rosters: HashMap<String, SignedRoster>,
+        key_packages: HashMap<Vec<u8>, Vec<DeviceKeyPackage>>,
+        group_info: HashMap<String, (Vec<u8>, u64)>,
+    }
+
+    async fn spawn_mock_api(state: Arc<Mutex<MockApi>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let mut parts = lines.next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut len = 0usize;
+                    let mut auth_account = Vec::new();
+                    let mut auth_device = Vec::new();
+                    for line in lines {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        } else if let Some(v) = line
+                            .strip_prefix("authorization: Bearer ")
+                            .or_else(|| line.strip_prefix("Authorization: Bearer "))
+                        {
+                            let mut tp = v.trim().split(':');
+                            if let (Some(a), Some(d)) = (tp.next(), tp.next()) {
+                                auth_account = ::hex::decode(a).unwrap_or_default();
+                                auth_device = ::hex::decode(d).unwrap_or_default();
+                            }
+                        }
+                    }
+                    while buf.len() < head_end + len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[head_end..head_end + len];
+                    let (status, resp_body) = {
+                        let mut s = state.lock().unwrap();
+                        if method == "GET"
+                            && path.starts_with("/api/v1/accounts/")
+                            && path.ends_with("/roster")
+                        {
+                            let acct = path
+                                .trim_start_matches("/api/v1/accounts/")
+                                .trim_end_matches("/roster");
+                            match s.rosters.get(acct) {
+                                Some(r) => (
+                                    "200 OK",
+                                    GetRosterResponse {
+                                        roster: Some(r.clone()),
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages" {
+                            let req = PublishKeyPackagesRequest::decode(body).unwrap();
+                            let entry = s.key_packages.entry(auth_account).or_default();
+                            for kp in req.key_packages {
+                                entry.push((auth_device.clone(), kp));
+                            }
+                            if !req.last_resort_key_package.is_empty() {
+                                entry.push((auth_device, req.last_resort_key_package));
+                            }
+                            ("200 OK", Vec::new())
+                        } else if method == "POST" && path == "/api/v1/mls/key-packages/claim" {
+                            let req = ClaimKeyPackageRequest::decode(body).unwrap();
+                            let mut out = Vec::new();
+                            if let Some(pool) = s.key_packages.get_mut(&req.account_id) {
+                                if let Some(pos) =
+                                    pool.iter().position(|(dev, _)| dev != &auth_device)
+                                {
+                                    let (dev, kp) = pool.remove(pos);
+                                    out.push(claim_key_package_response::Claimed {
+                                        device_id: dev,
+                                        key_package: kp,
+                                    });
+                                }
+                            }
+                            (
+                                "200 OK",
+                                ClaimKeyPackageResponse { key_packages: out }.encode_to_vec(),
+                            )
+                        } else if method == "POST" && path == "/api/v1/mls/group-info" {
+                            let req = PublishGroupInfoRequest::decode(body).unwrap();
+                            s.group_info.insert(
+                                wire::display(&req.channel_id),
+                                (req.group_info, req.epoch),
+                            );
+                            ("200 OK", Vec::new())
+                        } else if method == "GET" && path.starts_with("/api/v1/mls/group-info/") {
+                            let ch = path.trim_start_matches("/api/v1/mls/group-info/");
+                            match s.group_info.get(ch) {
+                                Some((gi, epoch)) => (
+                                    "200 OK",
+                                    GetGroupInfoResponse {
+                                        group_info: gi.clone(),
+                                        epoch: *epoch,
+                                    }
+                                    .encode_to_vec(),
+                                ),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        } else {
+                            ("404 Not Found", Vec::new())
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn make_device(
+        acct_byte: u8,
+        dev_byte: u8,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, SignedRoster, Verified) {
+        let root = generate_signing_key().unwrap();
+        let id = blake3(&root.verifying_key().to_bytes()).to_vec();
+        let dev_key = generate_signing_key().unwrap();
+        let seed = dev_key.to_bytes().to_vec();
+        let dev_id = vec![dev_byte; 16];
+        let acct_id = vec![acct_byte; 16];
+        let now = Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+        let entry = device_entry(
+            &id,
+            &NewDevice {
+                device_id: dev_id.clone(),
+                public_key: dev_key.verifying_key().to_bytes().to_vec(),
+                label: "dev".into(),
+                kind: DeviceKind::Native,
+                web_origin: String::new(),
+                added_at: now,
+            },
+            Signer::Root(&root),
+        );
+        let body = roster_body(
+            &id,
+            1,
+            &root.verifying_key().to_bytes(),
+            vec![],
+            vec![entry],
+            vec![],
+            now,
+        );
+        let signed = sign_roster(&body, Signer::Root(&root));
+        let verified = verify_roster(&signed, None, ts_nanos(Some(&now))).unwrap();
+        (acct_id, dev_id, seed, signed, verified)
+    }
+
+    fn api_for(base: &str, acct: &[u8], dev: &[u8]) -> Api {
+        Api::new(base).with_token(Some(format!("{}:{}", hex(acct), hex(dev))))
+    }
+
+    fn extract_send(outcomes: Vec<Outcome>) -> Command {
+        outcomes
+            .into_iter()
+            .find_map(|o| match o {
+                Outcome::Send(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected Outcome::Send")
+    }
+
+    fn event_from(cmd: &Command, seq: u64, actor_account: &[u8], actor_device: &[u8]) -> Event {
+        let Some(command::Op::SendEncrypted(SendEncrypted {
+            payload: Some(payload),
+            ..
+        })) = &cmd.op
+        else {
+            panic!("expected SendEncrypted");
+        };
+        Event {
+            event_id: wire::new_id(),
+            channel_id: cmd.channel_id.clone(),
+            seq,
+            command_id: cmd.command_id.clone(),
+            actor_account_id: actor_account.to_vec(),
+            actor_device_id: actor_device.to_vec(),
+            payload: Some(event::Payload::Encrypted(payload.clone())),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_all_replay_does_not_overwrite_previously_decrypted_dm_rows() {
+        let mock = Arc::new(Mutex::new(MockApi::default()));
+        let base = spawn_mock_api(Arc::clone(&mock)).await;
+        let dir = std::env::temp_dir().join(format!(
+            "lumia-dm-discard-{}",
+            wire::display(&wire::new_id())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (acct_a, dev_a, seed_a, signed_a, ver_a) = make_device(1, 0x11);
+        let (acct_b, dev_b, seed_b, signed_b, ver_b) = make_device(2, 0x22);
+        {
+            let mut s = mock.lock().unwrap();
+            s.rosters.insert(wire::display(&acct_a), signed_a);
+            s.rosters.insert(wire::display(&acct_b), signed_b);
+        }
+        let ch_id = vec![0x42; 16];
+        let ch = Channel {
+            channel_id: ch_id.clone(),
+            kind: ChannelKind::PersonalDm as i32,
+            participant_account_ids: vec![acct_a.clone(), acct_b.clone()],
+            ..Default::default()
+        };
+
+        let db_a = dir.join("a.db");
+        let db_b = dir.join("b.db");
+        let mut eng_a = DmEngine::new(
+            api_for(&base, &acct_a, &dev_a),
+            SqliteStore::open(&db_a).unwrap(),
+            acct_a.clone(),
+            dev_a.clone(),
+            &seed_a,
+            None,
+            ver_a,
+        )
+        .unwrap();
+        let mut eng_b = DmEngine::new(
+            api_for(&base, &acct_b, &dev_b),
+            SqliteStore::open(&db_b).unwrap(),
+            acct_b.clone(),
+            dev_b.clone(),
+            &seed_b,
+            None,
+            ver_b,
+        )
+        .unwrap();
+        eng_a.record_channel(&ch).unwrap();
+        eng_b.record_channel(&ch).unwrap();
+        eng_b
+            .on_welcome(&Welcome {
+                key_package_count: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Alice creates the group and welcomes Bob.
+        let commit_cmd = extract_send(eng_a.create_group(&ch_id).await.unwrap());
+        let ev1 = event_from(&commit_cmd, 1, &acct_a, &dev_a);
+        let welcome_cmd = extract_send(
+            eng_a
+                .on_notice(&Notice::Acked {
+                    command_id: commit_cmd.command_id,
+                    seq: 1,
+                })
+                .await
+                .unwrap(),
+        );
+        let ev2 = event_from(&welcome_cmd, 2, &acct_a, &dev_a);
+        eng_a
+            .on_notice(&Notice::Acked {
+                command_id: welcome_cmd.command_id,
+                seq: 2,
+            })
+            .await
+            .unwrap();
+
+        // Alice sends a message; Bob receives the log and decrypts it.
+        let msg_cmd = extract_send(eng_a.send_text(&ch_id, "secret history").unwrap());
+        let ev3 = event_from(&msg_cmd, 3, &acct_a, &dev_a);
+        let log = vec![ev1, ev2, ev3];
+        let stored: Vec<StoredEvent> = log
+            .iter()
+            .map(|e| StoredEvent {
+                seq: e.seq,
+                bytes: e.encode_to_vec(),
+            })
+            .collect();
+        SqliteStore::open(&db_b)
+            .unwrap()
+            .apply(LogKind::Channel, &ch_id, &stored)
+            .unwrap();
+        eng_b.on_events(&log).await.unwrap();
+
+        let before = SqliteStore::open(&db_b).unwrap().dm_rows(&ch_id).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].status, DmStatus::Decrypted);
+
+        // Server bumps recovery_generation: gateway calls discard_all() and replays the log.
+        {
+            let mut store_b = SqliteStore::open(&db_b).unwrap();
+            store_b.discard_all().unwrap();
+            store_b.apply(LogKind::Channel, &ch_id, &stored).unwrap();
+        }
+        eng_b.on_events(&log).await.unwrap();
+
+        let after = SqliteStore::open(&db_b).unwrap().dm_rows(&ch_id).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].status,
+            DmStatus::Decrypted,
+            "replaying events after discard_all must not wipe previously decrypted DM rows"
+        );
+        assert_eq!(after[0].bytes, before[0].bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
